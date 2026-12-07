@@ -1,6 +1,6 @@
 # Rapport · Projet TP dirigé LocaPro
 
-**Étudiant :** <login>
+**Étudiant :** Nawfel Kanniche (`nawfel`)
 
 Pour chaque étape : la mesure obtenue (reprise de `results/mesures.json`), la limite constatée, et pourquoi passer à la base suivante. Deux ou trois phrases suffisent ; c'est le raisonnement qui est évalué.
 
@@ -8,27 +8,45 @@ Pour chaque étape : la mesure obtenue (reprise de `results/mesures.json`), la l
 
 | Étape | Base | Mesure obtenue | Limite constatée | Pourquoi passer à la suivante |
 | --- | --- | --- | --- | --- |
-| 1 | PostgreSQL | | | |
-| 2 | MongoDB | | | |
-| 3 | Redis | | | |
-| 4 | Cassandra | | | |
-| 5 | Neo4j | | | |
-| 6 | pgvector | | | |
-| 7 | Assemblage | | | |
+| 1 | PostgreSQL | 10 locations confirmées pour 10 unités et 50 clients simultanés. Table large : 18 colonnes d'attributs, 82,1 % de cases vides. Recherche à 3 critères : 3,079 ms en table large, 4,277 ms en EAV (3 jointures). | La vitesse n'est pas en cause : c'est **le modèle**. Un schéma fixe range mal des attributs propres à chaque famille : la table large est surtout vide et chaque nouvelle famille demande un `ALTER TABLE` ; l'EAV ajoute une jointure par critère et stocke les valeurs en texte. | MongoDB range chaque équipement comme un **document** avec ses propres attributs (schéma souple) : pas de case vide, pas de jointure par attribut, la fiche se lit en un accès. |
+| 2 | MongoDB | Location naïve : 48 locations confirmées pour 10 unités ; atomique (`update_one` filtré + `$inc`) : 10. Lecture d'une fiche : p95 de 1,166 ms avec 1 client, 2,677 ms avec 16 clients, débit 10 083 lectures/s. | **La latence sous charge** : chaque lecture passe par le disque et le réseau de la base ; avec 16 clients le p95 a plus que doublé (× 2,3), et le débit ne suit plus le nombre de clients. | Redis sert les données les plus lues **depuis la mémoire**, en une commande atomique par opération : un cache devant MongoDB et des structures (panier, classement) qui ne touchent plus la base. |
+| 3 | Redis | Fiche depuis le cache, 16 clients : p95 1,528 ms et 19 285 lectures/s, contre 2,69 ms et 10 081/s depuis MongoDB (débit × 1,9). Tarif périmé affiché 10,0 s avec un cache de 10 s. 38 octets par événement : un an d'historique = 413 Go. | **Le volume** : tout doit tenir en mémoire, sur une machine ; 413 Go d'historique sont hors de portée. Et le cache sert des données **périmées** pendant toute sa durée de vie. | Cassandra écrit sur **disque**, répartit les partitions sur plusieurs nœuds par hachage et les copie : on grandit en ajoutant des machines, et la panne d'un nœud ne bloque rien. |
+| 4 | Cassandra | Écriture du flux : 3 543 événements/s. Les 20 dernières pages d'un client (une partition) : 4,254 ms. Lectures ONE, QUORUM et ALL : toutes répondent avec 3 nœuds (4,845 / 5,956 / 6,26 ms). « Qui a regardé l'équipement 7 » : refusée sans clé, 32,749 ms avec `ALLOW FILTERING`. | **Les relations** : une table sert une requête. Une question qui ne donne pas la clé de partition est refusée, ou oblige à lire toute la table ; il n'y a aucune jointure, donc aucune requête « de proche en proche ». | Neo4j stocke les **relations elles-mêmes** : suivre un lien est un pointeur, pas une jointure ni une nouvelle table. C'est exactement la forme de « ceux qui ont loué ceci ont aussi loué ». |
+| 5 | Neo4j | Recommandation à 2 sauts : 7,034 ms en Cypher contre 51,261 ms en SQL ; à 3 sauts : 31,963 ms contre 1 605,858 ms (× 50). « Ponceuse pour la terrasse » : 21 équipements pour la terrasse parmi les 50 trouvés par le nom ; 337 équipements pour la terrasse introuvables par le nom. | **Le sens** : le graphe ne trouve que ce qui est relié ou nommé. Une recherche sur le nom rate 337 équipements adaptés à la terrasse (les nettoyeurs haute pression), parce qu'ils ne contiennent pas le mot cherché. | pgvector range un **vecteur de sens** par équipement : on cherche les plus proches voisins de la requête, même sans mot commun. |
+| 6 | pgvector | Index HNSW (cosinus) : `ef_search` = 320, rappel@10 = 0,746 (aucun réglage mesuré n'atteignait 0,95 : le plus grand a été retenu). MRR · référence exacte : 1,0 par mots, 0,0 par le sens. MRR · intention : 0,62 par mots, 0,64 par le sens, 0,88 en fusion. | **L'exactitude** : la recherche par le sens rate complètement une référence exacte (MRR 0,0), et l'index approché perd des voisins (rappel 0,746 au réglage le plus large). | Aucune recherche ne suffit seule : la **fusion** (RRF) des mots et du sens atteint 1,0 sur les mots-clés et 0,88 sur l'intention et la référence. On **combine** donc les bases, ce que fait l'étape 7. |
+| 7 | Assemblage | Location directe sur 4 bases : 31,956 ms. Panne du graphe : 7 locations sur 20 vues en erreur, 7 incohérences restantes. Location fiable (boîte d'envoi) : 0 erreur, 7 événements en attente, 36 incohérences avant rattrapage puis 0 après, rattrapage en 220,9 ms ; elle coûte 58,188 ms. | **La cohérence entre bases** : aucune transaction ne couvre quatre bases. Une panne au milieu laisse les bases en désaccord, et le client voit une erreur alors que sa réservation est passée. | La boîte d'envoi rend le système **cohérent à terme** : PostgreSQL fait foi et garde la trace de ce qui reste à propager. Elle fonde l'architecture finale ci-dessous, au prix d'une location environ 1,8 fois plus lente (58,188 ms contre 31,956 ms). |
 
-**Conditions de mesure** (machine, mémoire donnée à Docker, nombre de clients simultanés, autres programmes ouverts) :
+### Expériences
+
+**Étape 2 · jusqu'à 32 clients simultanés.** J'ai relancé la lecture des fiches populaires avec 1, 2, 4, 8, 16 puis 32 clients. Le débit monte de 1 460 à 10 876 lectures/s, mais pas proportionnellement : 32 fois plus de clients ne donnent qu'environ 7,4 fois plus de débit. Le p95 passe de 1,276 ms (1 client) à 3,599 ms (16 clients) puis 6,567 ms (32 clients) : il **double à partir de 16 clients**, sur une machine de 12 cœurs. Au-delà du nombre de cœurs, les clients se disputent le processeur et la base : chaque requête attend son tour. C'est la limite de latence qui justifie de mettre un cache en mémoire devant MongoDB.
+
+**Étape 3 · la durée du cache.** J'ai refait la mesure du tarif périmé avec un cache de 2, 5, 10 puis 30 s : le site a affiché l'ancien tarif pendant 2,0 / 5,0 / 10,1 / 30,0 s. Le retard est **égal à la durée de vie du cache** : c'est un réglage direct entre fraîcheur et charge. Un cache long soulage davantage MongoDB, mais affiche plus longtemps un prix faux. D'où la règle de l'architecture finale : jamais de prix lu dans le cache au moment de payer.
+
+**Étape 4 · une seconde table pour une seconde question.** Pour « qui a consulté l'équipement 7 », j'ai créé `consultations_par_equipement` (partition par équipement) et réécrit le même flux de 100 000 pages vues (débit 3 148 écritures/s). La lecture prend **2,359 ms** contre **109,181 ms** avec `ALLOW FILTERING` sur la table par client, soit **46 fois plus vite**. Le prix : **2 lignes écrites par page vue** et deux tables à tenir à jour. C'est la logique de Cassandra : une table par requête, des écritures bon marché que l'on accepte de dupliquer. Mais chaque nouvelle relation entre les données demande une nouvelle table, ce qui confirme la limite de l'étape.
+
+**Étape 5 · un équipement très loué contre un équipement peu loué.** Pour l'équipement le plus loué (27 clients), Cypher répond en 9,32 ms à 2 sauts et 84,04 ms à 3 sauts ; SQL en 58,48 ms puis **6 837,889 ms** (× 81). Pour un équipement peu loué (2 clients) : Cypher 4,755 ms puis 15,169 ms ; SQL 65,038 ms puis 923,438 ms. Le coût du graphe suit **le voisinage parcouru** : peu de liens, peu de travail. En SQL, chaque saut est une jointure sur toute la vue des locations, donc même un équipement peu loué paie près d'une seconde à 3 sauts. Plus il y a de sauts et de clients, plus l'écart se creuse.
+
+**Étape 7 · la durée de la panne.** Avec une panne du graphe pendant 3, 7 puis 15 des 20 locations fiables, il reste exactement **3, 7 puis 15 événements en attente**, rattrapés en 83,3 / 190,4 / 735,9 ms, et **0 incohérence après rattrapage** dans les trois cas. La boîte d'envoi ne perd donc rien, quelle que soit la durée de la panne. Mais le rattrapage grandit avec le nombre d'événements (environ 49 ms par événement pour 15) : plus la panne dure, plus les autres bases restent longtemps en retard.
+
+**Conditions de mesure :** ordinateur portable, processeur Intel Core i5-1235U (12ᵉ génération, 12 cœurs logiques), 15,7 Go de RAM ; Docker Desktop 29.7.2 avec WSL 2 (Ubuntu), mémoire allouée par défaut ; Python 3.14 dans un environnement virtuel ; jusqu'à 32 clients simultanés (étape 2) et 64 écrivains (flux Cassandra). Pendant les mesures étaient ouverts un navigateur (une dizaine d'onglets), Discord et VS Code : les durées absolues en sont un peu bruitées, les rapports beaucoup moins.
 
 ## Questions de l'étape 4
 
-- Avec N = 3, quels couples (R, W) garantissent de relire la dernière écriture ?
-- Pourquoi `QUORUM` survit-il à la panne d'un nœud, et pas `ALL` ?
+- **Avec N = 3, quels couples (R, W) garantissent de relire la dernière écriture ?** Il faut que les copies lues et les copies écrites se recoupent toujours, soit **R + W > N = 3**. Les couples qui conviennent sont (1, 3), (2, 2), (3, 1), (2, 3), (3, 2) et (3, 3). Le choix courant est (2, 2), c'est-à-dire `QUORUM` en lecture et en écriture : la lecture porte toujours sur au moins une copie à jour, sans attendre les trois nœuds.
+- **Pourquoi `QUORUM` survit-il à la panne d'un nœud, et pas `ALL` ?** `QUORUM` attend 2 réponses sur 3 : si un nœud tombe, les deux autres suffisent. `ALL` attend les 3 copies : un seul nœud absent et la requête échoue. Avec 3 nœuds en service, les trois niveaux répondent (4,845 ms en ONE, 5,956 ms en QUORUM, 6,26 ms en ALL). Plus le niveau demande de copies, plus il est lent, et moins il tolère de pannes.
 
 ## Questions de l'étape 7
 
-- Pourquoi PostgreSQL passe-t-il en premier, et pourquoi l'événement est-il écrit dans la même transaction que la réservation ?
-- Pendant la panne du graphe, que voit le client avec la location directe, et avec la location fiable ? Combien de désaccords restent dans chaque cas ?
-- Qu'est-ce qui rend chaque effet de `propager()` rejouable ? Que se passerait-il sans cela ?
-- Que garantit la boîte d'envoi, et que ne garantit-elle pas ? Pourquoi ne pas faire une seule transaction sur les quatre bases ?
+- **Pourquoi PostgreSQL passe-t-il en premier, et pourquoi l'événement est-il écrit dans la même transaction que la réservation ?** PostgreSQL **fait foi** : c'est lui qui garantit le parc et le tout-ou-rien (pas de surréservation). Tant que la réservation n'y est pas validée, rien ne doit changer ailleurs ; si elle est refusée, il n'y a rien à défaire dans les autres bases. L'événement est écrit dans la **même transaction** pour que la réservation et la trace de ce qu'il reste à propager existent ensemble, ou pas du tout. Une réservation validée ne peut donc jamais être oubliée par les autres bases, et un événement ne peut pas exister pour une réservation annulée.
+- **Pendant la panne du graphe, que voit le client avec la location directe, et avec la location fiable ? Combien de désaccords restent dans chaque cas ?** Avec la location directe, le client voit **7 erreurs sur 20**, alors que ses 7 réservations sont bien passées dans PostgreSQL, et **7 incohérences restent** après la panne (relations absentes du graphe) : personne ne les répare. Avec la location fiable, il voit **0 erreur**. Pendant la panne, on compte 36 incohérences (les effets des 7 événements en attente ne sont pas encore appliqués), mais **0 après rattrapage** : les 7 événements sont propagés en 220,9 ms dès le retour du graphe.
+- **Qu'est-ce qui rend chaque effet de `propager()` rejouable ? Que se passerait-il sans cela ?**
+  - Supprimer une fiche du cache deux fois donne le même résultat.
+  - La ligne Cassandra a la même clé primaire `((client_id), reservation_id, equipement_id)` : la réécrire la remplace, sans la doubler.
+  - La relation du graphe est écrite avec **`MERGE`** sur `{reservation, source}` : elle n'est créée que si elle n'existe pas.
+  - Le classement (`ZINCRBY`) n'est pas rejouable par nature. Un ensemble Redis retient donc les réservations déjà comptées, et l'ajout au classement part dans le même bloc `MULTI/EXEC` que ce marquage.
+
+  Sans cela, un événement interrompu puis repris, ou rejoué en entier, compterait deux fois : des relations en double dans le graphe faussant les recommandations, et un classement gonflé. La vérification « tout rejouer ne change rien » (0 incohérence) le prouve.
+- **Que garantit la boîte d'envoi, et que ne garantit-elle pas ? Pourquoi ne pas faire une seule transaction sur les quatre bases ?** Elle garantit qu'**aucune réservation validée n'est perdue** pour les autres bases, et qu'elles finiront d'accord (**cohérence à terme**) : 0 incohérence après rattrapage, quelle que soit la durée de la panne (3, 7 ou 15 locations dans l'expérience). Elle ne garantit **pas la cohérence immédiate** : tant que le graphe est en panne, une recommandation peut ignorer une location, pendant toute la durée de la panne plus le temps du rattrapage. Une transaction unique sur quatre bases (validation à deux phases) demanderait que les quatre bases la prennent en charge, ce que Redis, Cassandra et ce graphe ne font pas ensemble. Elle bloquerait aussi toute location dès qu'une base est en panne, alors que le but est justement que le client ne voie rien. Elle rendrait enfin chaque location aussi lente que la plus lente des bases.
 
 ## Architecture finale
 
@@ -36,12 +54,12 @@ Une ligne par donnée de LocaPro.
 
 | Donnée | Base | Copies | Niveau de garantie | Mesure qui justifie ce choix |
 | --- | --- | --- | --- | --- |
-| Réservations et parc | | | | |
-| Catalogue des équipements | | | | |
-| Panier | | | | |
-| Cache des fiches, équipements les plus loués | | | | |
-| Historique de navigation | | | | |
-| Recommandations | | | | |
-| Recherche (mots et sens) | | | | |
+| Réservations et parc | PostgreSQL (source de vérité, avec la boîte d'envoi `a_propager`) | 1 primaire + 1 réplique synchrone | ACID : transaction tout-ou-rien, retrait conditionnel `UPDATE … WHERE quantite >= q` | 10 locations confirmées pour 10 unités et 50 clients (contre 48 avec une location naïve) |
+| Catalogue des équipements | MongoDB (un document par équipement, index ESR) | 3 (replica set) | écriture confirmée par la majorité ; modification atomique par document | table large : 82,1 % de cases vides ; EAV : 1 jointure par critère ; fiche lue en p95 1,166 ms |
+| Panier | Redis (hachage, durée de vie de 30 min) | 1 + 1 réplique | en mémoire, persistance par journal : une perte d'une seconde au pire est acceptable pour un panier | p95 1,528 ms et 19 285 opérations/s depuis la mémoire |
+| Cache des fiches, équipements les plus loués | Redis (cache de 10 s ; ensemble trié pour le classement) | 1 + 1 réplique | cohérence à terme : retard maximal = durée du cache ; le prix est toujours relu dans PostgreSQL au paiement | tarif périmé affiché 2,0 / 5,0 / 10,1 / 30,0 s pour un cache de 2 / 5 / 10 / 30 s ; débit × 1,9 par rapport à MongoDB |
+| Historique de navigation | Cassandra (une table par requête : par client, par équipement) | 3 (facteur de copie 3) | `QUORUM` en lecture et en écriture (R + W = 4 > 3) : tolère la panne d'un nœud | 3 543 écritures/s ; 4,254 ms pour les 20 dernières pages d'un client ; un an d'historique = 413 Go, impossible en mémoire |
+| Recommandations | Neo4j (relations `A_LOUE`) | 1 + 1 réplique en lecture | cohérence à terme, alimentée par `propager()` | 3 sauts : 31,963 ms en Cypher contre 1 605,858 ms en SQL ; 0 incohérence après rattrapage |
+| Recherche (mots et sens) | PostgreSQL : recherche par mots + pgvector (HNSW, cosinus), fusionnées par RRF | celles de PostgreSQL | index approché (rappel@10 = 0,746 à `ef_search` = 320) ; la recherche par mots garantit les références exactes | MRR fusion : 1,0 (mots-clés), 0,88 (intention), 0,88 (référence), contre 0,0 pour le sens seul sur une référence |
 
-**Ce qui casserait d'abord avec cent fois plus d'utilisateurs, et pourquoi :**
+**Ce qui casserait d'abord avec cent fois plus d'utilisateurs, et pourquoi :** d'abord **la propagation et le primaire PostgreSQL**. Toutes les locations passent par une seule machine qui écrit la réservation et l'événement dans la même transaction : une location fiable coûte déjà 58,188 ms. Et `propager()` traite les événements un par un, environ 49 ms par événement d'après le rattrapage de 15 événements en 735,9 ms, soit une vingtaine d'événements par seconde. Avec cent fois plus de locations, la file `a_propager` grandirait plus vite qu'elle ne se vide : le cache, l'historique et surtout les recommandations prendraient un retard croissant. Il faudrait alors plusieurs propagateurs en parallèle (par client, pour garder l'ordre), et répartir les réservations par agence sur plusieurs bases PostgreSQL. Vient ensuite **le graphe** : avec cent fois plus de clients, un équipement populaire devient un super-nœud. À 3 sauts, il coûte déjà 84,04 ms pour 27 clients, contre 15,169 ms pour 2 : il faudrait limiter les parcours (sauts, période récente) ou précalculer les recommandations. À l'inverse, Cassandra et Redis grandissent en ajoutant des nœuds.
