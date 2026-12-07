@@ -6,5 +6,26 @@
     "recherche à 3 critères, table large (ms)": 3.079,
     "recherche à 3 critères, EAV (ms)": 4.277,
     "jointures en EAV pour 3 critères": 3
+  },
+  "etape 2": {
+    "location naïve : locations confirmées pour 10 unités": 48,
+    "location atomique : locations confirmées pour 10 unités": 10,
+    "lecture d'une fiche, 1 client, p95 (ms)": 1.166,
+    "lecture d'une fiche, 16 clients, p95 (ms)": 2.677,
+    "lecture d'une fiche, 16 clients, débit (par s)": 10083,
+    "expérience : 1 clients, p95 (ms)": 1.276,
+    "expérience : 1 clients, débit (par s)": 1460,
+    "expérience : 2 clients, p95 (ms)": 0.987,
+    "expérience : 2 clients, débit (par s)": 2906,
+    "expérience : 4 clients, p95 (ms)": 1.469,
+    "expérience : 4 clients, débit (par s)": 4377,
+    "expérience : 8 clients, p95 (ms)": 2.093,
+    "expérience : 8 clients, débit (par s)": 6062,
+    "expérience : 16 clients, p95 (ms)": 3.599,
+    "expérience : 16 clients, débit (par s)": 7528,
+    "expérience : 32 clients, p95 (ms)": 6.567,
+    "expérience : 32 clients, débit (par s)": 10876,
+    "expérience : nombre de clients où le p95 double": 16,
+    "expérience : cœurs de la machine": 12
   }
 }
